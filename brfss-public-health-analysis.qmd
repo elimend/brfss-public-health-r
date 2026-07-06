@@ -1,0 +1,636 @@
+---
+title: "Predicting Mental Health Burden from CDC BRFSS Public Health Data"
+subtitle: "A regression analysis of physical, economic, and psychological predictors in R"
+author: "eli mend"
+format: html
+editor_options:
+  chunk_output_type: inline
+---
+
+# Overview
+
+This project uses the CDC Behavioral Risk Factor Surveillance System (BRFSS) 2021 dataset — one of the largest continuously-conducted health survey systems in the world, with roughly 438,000 respondents — to model **mental health burden** as a function of physical, economic, and prior-psychological factors.
+
+**Research question:** Can the number of days a respondent reports poor mental health in the past 30 days (`MENTHLTH`) be predicted from a combination of recent physical health (`PHYSHLTH`), current employment status (`EMPLOY1`), and history of clinical depression diagnosis (`ADDEPEV3`)?
+
+The four variables were chosen deliberately to capture three dimensions that health research consistently identifies as relevant to mental health outcomes:
+
+- **Somatic** — `PHYSHLTH` captures recent physical health days.
+- **Economic** — `EMPLOY1` captures current employment status, a proxy for economic security.
+- **Prior psychological** — `ADDEPEV3` captures whether the respondent has ever been clinically diagnosed with depression.
+
+**Tech stack:** R, Quarto, `tidyverse`, `psych`, `olsrr`, `ggplot2`.
+
+**Dataset:** BRFSS 2021 (`brfss2021.csv`). Download from the CDC BRFSS site. Codebook required for variable-level cleaning.
+
+---
+
+# Setup
+
+Clear the environment, load libraries, and load the BRFSS 2021 extract.
+
+```{r}
+rm(list = ls())
+
+library(tidyverse)
+library(psych)
+library(olsrr)
+
+brf <- read_csv("brfss2021.csv", show_col_types = FALSE)
+```
+
+---
+
+# Variable Selection and Cleaning
+
+The BRFSS uses coded response values that require variable-by-variable cleaning decisions driven by the codebook. Sentinel values like `88` mean "None" (not missing), `77` means "Don't know / Not sure," and `99` means "Refused." Getting these right materially changes the results — a blind `na.omit()` would treat "None" as missing and destroy the zero-inflation that is the whole point of the response variable.
+
+The following block selects the four variables, filters invalid response codes, recodes `88 = None` to `0` for the day-count variables, and factorizes the categorical variables with descriptive labels.
+
+```{r}
+# Select only the variables we want to work with
+brf_Q11 <- brf %>%
+  select(MENTHLTH, PHYSHLTH, EMPLOY1, ADDEPEV3)
+
+# Cleaning each variable based on Codebook values for each:
+# MENTHLTH: 1–30 and 88 = valid values; 77 = Don't know and 99 = Refused will be removed
+# PHYSHLTH: 1–30 and 88 = valid values; 77 = Don't know and 99 = Refused will be removed
+# EMPLOY1: Keep (1–8 = valid employment categories); 9 = Refused will be removed
+# ADDEPEV3: 1 = Yes, 2 = No are valid; 7 = Don't know, 9 = Refused will be removed
+# More details of each variable will be shown below in the discussion.
+
+# Clean the dataset by removing codes that do not help (i.e. Don't know as an answer or refusal to answer the question) as well as removing NAs in each column
+brf_cleaned <- brf_Q11 %>%
+  filter(
+    !MENTHLTH %in% c(77, 99),
+    !PHYSHLTH %in% c(77, 99),
+    !EMPLOY1 %in% c(9),
+    !ADDEPEV3 %in% c(7, 9),
+    !is.na(MENTHLTH),
+    !is.na(PHYSHLTH),
+    !is.na(EMPLOY1),
+    !is.na(ADDEPEV3)
+  )
+
+brf_cleaned <- brf_cleaned %>%
+  mutate(
+    # Recode 88 = "None" to 0 to accurately reflect the count of poor health days for both MENTHLTH and PHYSHLTH
+    MENTHLTH = ifelse(MENTHLTH == 88, 0, MENTHLTH),
+    PHYSHLTH = ifelse(PHYSHLTH == 88, 0, PHYSHLTH)
+  )
+
+
+# Make sure ADDEPEV3 and EMPLOY1 are factors - be used later
+brf_health_factors <- brf_cleaned %>%
+  mutate(
+    ADDEPEV3 = factor(ADDEPEV3, labels = c("Yes", "No")),
+    EMPLOY1 = factor(EMPLOY1, labels = c(
+      "Employed", "Self-employed", "Out of work > 1y", "Out of work < 1y",
+      "Homemaker", "Student", "Retired", "Unable to work"
+    ))
+  )
+```
+
+## Cleaning decisions
+
+In this project, the aim is to predict mental health burden (MENTHLTH) using physical health status (PHYSHLTH), current employment (EMPLOY1), and any history of clinical depression (ADDEPEV3). All these predictors reflect the physical, economic, and prior psychological factors that could influence an individual's mental health burden.
+
+
+__Variable 1: MENTHLTH (Response Variable)__
+This variable records how many days in the past 30 days the respondent’s mental health was “not good.”
+
+*Valid responses for the project:*  
+
+- Values: 1–30  
+
+  - These indicate the number of days the respondent said their mental health was not good.  
+- Value: 0 = None 
+
+     - The value 0 means the respondent did not have any days in the past month that their        mental health was not good (meaning no mental burden).  
+     
+     - Originally, the BRFSS dataset used 88 to represent “None” (0 days of poor mental health). In the Q11 code chunk above, 88 was recoded to 0.    
+    This change reflects the true count of days and maintains the numeric integrity of the variable for later analysis.
+
+*Invalid responses for the project:*  
+
+- 77 = “Don’t know/Not sure”   
+
+- 99 = “Refused”
+
+Both values were removed as invalid responses in the Q11 code chunk, as they hold no significant value in keeping them for the purpose of the project. NA values were also removed for the same reason. There are no extra decimals or units implied.
+
+---
+
+__Variable 2: PHYSHLTH (Predictor)__
+Similar structure to MENTHLTH. It records days physical health was not good.
+  
+*Valid responses for the project:*  
+
+- Values: 1–30  
+
+  - These indicate the number of days the respondent said their physical health was not good.
+  
+- Value: 0 = None  
+
+  - The value 0 means the respondent did not have any days in the past month that their        physical health was not good (meaning their physical health was fine/healthy).   
+  
+  - Originally, the BRFSS dataset used 88 to represent “None” (0 days of poor mental health). In the Q11 code chunk above, 88 was recoded to 0.    
+    This change reflects the true count of days and maintains the numeric integrity of the variable for later analysis.
+
+*Invalid responses for the project:*  
+
+- 77 = “Don’t know/Not sure”     
+
+- 99 = “Refused”
+  
+  
+Both values were removed as invalid responses in the Q11 code chunk, as they hold no significant value in keeping them for the purpose of the project. NA values were also removed for the same reason. There are no extra decimals or units implied.  
+
+---
+
+__Variable 3: EMPLOY1 (Predictor)__
+Captures employment status with the below values and their text label:
+
+*Valid responses for the project:*   
+
+  - 1 = Employed for wages   
+  
+  - 2 = Self-employed     
+  
+  - 3 = Out of work > (greater than) 1 year 
+  
+  - 4 = Out of work < (less than) 1 year  
+  
+  - 5 = Homemaker         
+  
+  - 6 = Student       
+  
+  - 7 = Retired       
+  
+  - 8 = Unable to work   
+  
+
+The above values (1-8) are valid responses that are kept for the project.
+
+*Invalid values/responses:* 
+
+  - 9 = Refused           
+
+The above value (9 or refused to answer the question) were removed as invalid responses in the Q11 code chunk, as they hold no significant value in keeping them for the purpose of the project. NA values were also removed for the same reason. There are no extra decimals or units implied.
+
+---
+
+__Variable 4: ADDEPEV3 (Predictor)__
+Indicates whether the respondent was ever told they had a depressive disorder before.
+
+*Valid responses for the project:*    
+
+  - 1 = Yes    
+  
+  - 2 = No      
+
+*Invalid values/responses:*  
+
+  - 7 = Don’t know  
+  
+  - 9 = Refused  
+
+
+Only 1 and 2 are valid; 7 and 9 were excluded.
+The values 7 and 9 were removed as invalid responses in the Q11 code chunk, as they hold no significant value in keeping them for the purpose of the project. NA values were also removed for the same reason. There are no extra decimals or units implied.
+
+---
+
+__Summary Cleaning and Dataset Use__     
+
+- Invalid codes (`77`, `88`, `99`) and missing values were removed from all four variables.
+
+- `88` was recoded to `0` in both `MENTHLTH` and `PHYSHLTH` to properly represent "None." 
+
+- Two datasets were created:     
+
+  - `brf_cleaned`: Used for modeling and analysis with cleaned numeric values. 
+  
+  - `brf_health_factors`: A version with `EMPLOY1` and `ADDEPEV3` converted to factors, used for later plotting.
+
+---
+
+# Outlier Handling
+
+An IQR-based outlier check was applied to the two day-count variables (`MENTHLTH` and `PHYSHLTH`). The categorical variables were not subject to outlier filtering.
+
+```{r}
+# Calculate IQR-based bounds for MENTHLTH
+# Normally you would want to add na.rm = TRUE to ignore NAs but we have already removed NAs in Q11
+iqr_mental <- IQR(brf_cleaned$MENTHLTH) # Get the IQR of MENTHLTH
+q1_mental <- quantile(brf_cleaned$MENTHLTH, 0.25) # Q1 is lower (25%) of data
+q3_mental <- quantile(brf_cleaned$MENTHLTH, 0.75) # Q3 is upper (75%) of data
+upper_bound_mental <- q3_mental + 1.5 * iqr_mental # Calculate upper fence by taking Q3 + 1.5 times IQR
+
+# Calculate IQR-based bounds for PHYSHLTH
+# Normally you would want to add na.rm = TRUE to ignore NAs but we have already removed NAs in Q11
+iqr_phys <- IQR(brf_cleaned$PHYSHLTH) # Get the IQR of PHYSHLTH
+q1_phys <- quantile(brf_cleaned$PHYSHLTH, 0.25) # Q1 is lower (25%) of data
+q3_phys <- quantile(brf_cleaned$PHYSHLTH, 0.75) # Q3 is upper (75%) of data
+upper_bound_phys <- q3_phys + 1.5 * iqr_phys # Calculate upper fence by taking Q3 + 1.5 times IQR
+
+# We do not use the q1_mental nor q1_phys since we do not need the lower fence, explained in more detail later on in the code chunk and discussion.
+
+# Filter out outliers above IQR upper bounds
+# Lower bounds if not filtered because 0 is the lowest the data for these two variables can go and thus is a valid value without outliers
+brf_Q12_out <- brf_cleaned %>%
+  filter(
+    MENTHLTH <= upper_bound_mental,
+    PHYSHLTH <= upper_bound_phys
+  )
+
+# Save cleaned dataset of Q12, removing outliers
+Q12 <- brf_Q12_out
+```
+
+## Discussion
+
+The Interquartile Range (IQR) method was used to identify upper-end outliers in the MENTHLTH and PHYSHLTH variables.
+
+No lower-bound filtering was performed because:   
+
+- `0` (converted from 88 in Q11) is a valid and meaningful value.  
+
+- It represents respondents who experienced no mentally or physically unhealthy days.
+
+No outlier filtering was applied to EMPLOY1 or ADDEPEV3, since these are categorical variables (i.e, there is no outliers with these type of variables because all values are useful except the ones we already filtered out in Q11.)
+
+---
+
+__Observations and Results from Q12:__    
+In the Q12 code chunk IQR method was performed and the brf_Q12 resulting dataset was studied. 
+
+- After applying the IQR method:  
+
+  - The upper bound for `MENTHLTH` was **10**. 
+  
+  - The upper bound for `PHYSHLTH` was **5**.  
+  
+- This means:     
+  - Any response reporting more than 10 mentally unhealthy days would be excluded.  
+  
+  - Any response reporting more than 5 physically unhealthy days would be excluded.  
+  
+
+Although an IQR-based method flagged many of these as "outliers", using this rule would remove nearly 100,000 records and erase essential variation tied to the project.
+
+
+---
+
+__Final Decision for Q12__
+
+After reviewing the Codebook and distribution of MENTHLTH and PHYSHLTH from Q12, it was chosen not to remove high values. These are not data errors but valid, important responses that reflect severe or chronic health burdens from respondents.
+
+Therefore, the `brf_cleaned` dataset from Q11 will continue to be used for all subsequent questions.
+
+---
+
+# Exploratory Visualizations
+
+Univariate distributions for each variable, plus combined-variable plots to inspect the relationships that later regression models will attempt to formalize.
+
+```{r}
+# UNIVARIATE PLOTS
+# 1. Histogram: Distribution of Days with Poor Mental Health
+ggplot(brf_cleaned, aes(x = MENTHLTH)) +
+  geom_histogram(binwidth = 1, fill = "#619CFF", color = "black") +
+  labs(
+    title = "Distribution of Days with Poor Mental Health",
+    x = "Number of Days (Past 30)",
+    y = "Count of Respondents"
+  )
+
+# 2. Histogram: Distribution of Days with Poor Physical Health
+ggplot(brf_cleaned, aes(x = PHYSHLTH)) +
+  geom_histogram(binwidth = 1, fill = "#F8766D", color = "black") +
+  labs(
+    title = "Distribution of Days with Poor Physical Health",
+    x = "Number of Days (Past 30)",
+    y = "Count of Respondents"
+  )
+
+# 3. Bar Plot: Frequency of Depression Diagnosis (ADDEPEV3)
+ggplot(brf_health_factors, aes(x = ADDEPEV3)) +
+  geom_bar(fill = "#69b3a2") +
+  labs(
+    title = "Distribution of Depression Diagnosis (ADDEPEV3)",
+    x = "Diagnosed with Depression",
+    y = "Count of Respondents"
+  ) +
+  theme_minimal()
+
+# 4. Bar Plot: Frequency of Employment Status (EMPLOY1)
+ggplot(brf_health_factors, aes(x = EMPLOY1)) +
+  geom_bar(fill = "#F8766D") +
+  labs(
+    title = "Distribution of Employment Status (EMPLOY1)",
+    x = "Employment Category",
+    y = "Count of Respondents"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))  # Rotate labels for readability
+
+
+# BIVARIATE PLOTS
+# 5. Boxplot: MENTHLTH by Depression Diagnosis
+ggplot(brf_health_factors, aes(x = ADDEPEV3, y = MENTHLTH)) +
+  geom_boxplot(fill = "#00BA38") +
+  labs(
+    title = "Mental Health Days by Depression Diagnosis",
+    x = "Diagnosed with Depression",
+    y = "Days of Poor Mental Health"
+  )
+
+# 6. Boxplot: PHYSHLTH by Depression Diagnosis
+ggplot(brf_health_factors, aes(x = ADDEPEV3, y = PHYSHLTH)) +
+  geom_boxplot(fill = "#66C2A5") +
+  labs(
+    title = "Physical Health Days by Depression Diagnosis",
+    x = "Diagnosed with Depression",
+    y = "Days of Poor Physical Health"
+  )
+
+# 7. Boxplot: MENTHLTH by Employment Status
+ggplot(brf_health_factors, aes(x = EMPLOY1, y = MENTHLTH)) +
+  geom_boxplot(fill = "#E76BF3") +
+  labs(
+    title = "Mental Health Days by Employment Status",
+    x = "Employment Category",
+    y = "Days of Poor Mental Health"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) # Rotate labels for readability
+
+# 8. Boxplot: PHYSHLTH by Employment Status
+ggplot(brf_health_factors, aes(x = EMPLOY1, y = PHYSHLTH)) +
+  geom_boxplot(fill = "#FDAE61") +
+  labs(
+    title = "Physical Health Days by Employment Status",
+    x = "Employment Category",
+    y = "Days of Poor Physical Health"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) # Rotate labels for readability
+```
+
+## Observations
+
+__Univariate Visualizations__   
+
+1. Distribution of Days with Poor Mental Health (MENTHLTH):        
+This histogram shows the frequency distribution of the number of days respondents reported experiencing poor mental health in the past 30 days. It shows a right skewed distribution, with a large number of respondents reporting 0 days of poor mental health. The count decreases sharply as the number of days increases, though there are visible spikes at values such as 5, 10, 15, and 30. This suggests a subgroup of respondents experiencing chronic or recurring mental health issues, while the majority report little to no poor mental health in the past month.   
+
+2. Distribution of Days with Poor Physical Health (PHYSHLTH):    
+This histogram shows the frequency distribution of the number of days respondents reported experiencing poor physical health in the past 30 days. Similar to MENTHLTH, PHYSHLTH is also right skewed. A majority of individuals report 0 days of poor physical health, but there are noticeable spikes near 5 and 30 days. This long tail pattern suggests that while most respondents are generally physically well, a smaller portion experiences persistent physical chronic issues.
+     
+3. Distribution of Depression Diagnosis (ADDEPEV3):       
+The bar plot shows the count percentage of the number of respondents with and without a depressive disorder. The plot reveals that around 80% of respondents report not having been diagnosed with depression, while around 20% have. The relatively small proportion of individuals with a depression diagnosis suggests that although depression is not the norm, its impact can be significant.
+
+4. Distribution of Employment Status (EMPLOY1):     
+The bar plot shows the total count of respondents per work status category. In the plot, it is shown clearly that employment categories are unevenly distributed. The largest group is “Employed,” followed by “Retired.” Other categories such as “Unable to work” or “Out of work >1 year” have smaller frequencies. This breakdown helps understand how employment status is an important socioeconomic factor that may influence both mental and physical health.
+
+__Bivariate Visualizations:__   
+
+5. Mental Health Days by Depression Diagnosis:     
+This boxplot compares the distribution of poor mental health days between respondents diagnosed with depression and those who are not. A striking difference is seen between the two groups. The plot clearly shows that respondents with a depression diagnosis (ADDEPEV3 = Yes) have a higher median and a wider spread of poor mental health days compared to those without a diagnosis. This indicates that depression is associated with a greater mental health burden, even reaching up to the maximum of 30 days. In contrast, individuals without a diagnosis have much lower medians and less variability. This indicates that depression is associated with a greater mental health burden.
+
+6. Physical Health Days by Depression Diagnosis:        
+This boxplot compares the distribution of poor physical health days between respondents diagnosed with depression and those who are not. Although the separation isn’t as dramatic as MENTHLTH, those diagnosed with depression also report more poor physical health days compared to those without a diagnosis. This suggests an overlap between mental and physical health struggles, where those suffering from depression may experience more overall health difficulties.
+
+7. Mental Health Days by Employment Status:          
+The boxplot showing poor mental health days by employment status. The plot shows how mental health burden varies considerably by employment status. “Unable to work” and “Out of work >1y” groups show the highest median and spread in poor mental health days. In contrast, “Employed”/”Self-Employed” and “Retired” respondents generally report fewer poor mental health days. This reflects how employment stability may relate to better mental wellbeing.
+
+8. Physical Health Days by Employment Status:           
+The boxplot showing poor mental health days by employment status. Similarly to Mental Health Days plot above, the “Unable to work” group reports the highest levels of poor physical health, with the box reaching 30 days. While “Employed” and “Self-employed” show very low medians. Notably, even retirees report fewer physical health issues on average than those unemployed less than a year, indicating the possibility that involuntary joblessness or disability may have more severe health implications than age-based retirement.
+
+---
+
+__Overall Observations:__    
+
+- The univariate plots establish clear skewed distributions in both MENTHLTH and PHYSHLTH, showing that most people experience little to no burden, but a minority reports chronic issues.      
+
+- The categorical plots for ADDEPEV3 and EMPLOY1 provide context regarding the prevalence of depression and the socioeconomic composition of the sample.
+
+- The bivariate boxplots reveal that a depression diagnosis (ADDEPEV3) is strongly associated with a higher number of poor health days (both mental and physical).    
+
+-  Employment status provides important context — “Unable to work” is consistently the most burdened group across both mental and physical health outcomes.
+
+---
+
+# Descriptive Statistics
+
+Continuous and categorical descriptive summaries for each variable, plus cross-tabulations of mental health burden by depression diagnosis and employment status.
+
+```{r}
+# Continuous variables descriptive statistics for MENTHLTH and PHYSHLTH
+desc_ment <- describe(brf_cleaned$MENTHLTH)
+desc_phys <- describe(brf_cleaned$PHYSHLTH)
+
+# View specific statistics for center and variability - rounded to 2 decimal places
+center_variability <- tibble(
+  Variable = c("MENTHLTH", "PHYSHLTH"),
+  Mean = round(c(desc_ment$mean, desc_phys$mean), 2),
+  Median = round(c(desc_ment$median, desc_phys$median), 2),
+  SD = round(c(desc_ment$sd, desc_phys$sd), 2),
+  Min = round(c(desc_ment$min, desc_phys$min), 2),
+  Max = round(c(desc_ment$max, desc_phys$max), 2),
+  Range = round(c(desc_ment$range, desc_phys$range), 2)
+)
+
+
+# Frequency counts for categorical variables (depression diagnosis and employment status) — proportions rounded to 3 decimals and read like a percentage
+freq_depr <- brf_health_factors %>%
+  count(ADDEPEV3) %>%
+  mutate(Proportion = round(((n / sum(n)) * 100), 3))
+
+freq_employ <- brf_health_factors %>%
+  count(EMPLOY1) %>%
+  mutate(Proportion = round(((n / sum(n)) * 100), 3))
+
+
+
+# Calculate bivariate statistics 
+# Pearson correlation between MENTHLTH and PHYSHLTH - round result to 3 decimals
+cor_result <- cor.test(brf_cleaned$MENTHLTH, brf_cleaned$PHYSHLTH)
+cor_value <- round(cor_result$estimate, 3)
+# Cor.tests are not appropriate for categorical data like EMPLOY1 and ADDPEV3 between MENTHLTH, so that's why we do the below grouping summary
+
+
+# Grouped summary of MENTHLTH by ADDEPEV3 and EMPLOY1 (measures of center and variability) - rounded to 2 decimals
+group_ment_by_both <- brf_health_factors %>%
+  group_by(ADDEPEV3, EMPLOY1) %>%
+  summarise(
+    Count = n(),
+    Mean_MENTHLTH = round(mean(MENTHLTH), 2),
+    Median_MENTHLTH = round(median(MENTHLTH), 2),
+    SD_MENTHLTH = round(sd(MENTHLTH), 2),
+    Min_MENTHLTH = round(min(MENTHLTH), 2),
+    Max_MENTHLTH = round(max(MENTHLTH), 2)
+  )
+
+
+# Print out all outputs
+print(center_variability) # View only key information on MENTHLTH and PHYSHLTH variables
+print(cor_value) # Show correlation between MENTHLTH and PHYSHLTH
+print(freq_depr) # ADDEPEV3 frequency counts
+print(freq_employ) # EMPLOY1 frequency counts
+print(group_ment_by_both) # Group summary and how mental health burden (MENTHLTH) is affected by employment (EMPLOY1) and whether the respondent has had a depression diagnosed (ADDEPEV3) with descriptive stats
+```
+
+## Observations
+
+__Continuous variables:__
+
+*MENTHLTH (Mental Health Days):*
+
+The descriptive statistics for MENTHLTH (days of poor mental health) reveal a mean of 4.07 days and a median of 0 days, with values ranging from 0 to 30, and a standard deviation of 8.12 days. The statistics reveal a right skewed distribution, indicating that many respondents experience few (or no) days of poor mental health, typically less than 5 days a month. However, the high standard deviation of 8.12 suggests a smaller group experiences chronic or frequent mental health struggles — pulling the mean upward.
+
+*PHYSHLTH (Physical Health Days):*
+
+The descriptive statistics for PHYSHLTH (days of poor physical health) reveal a mean of 3.76 days, and a median of 0 days, with values ranging from 0 to 30, and a standard deviation of 8.31 days. Similar to MENTHLTH, this also shows a right skewed distribution, with most respondents reporting good physical health, but some experience prolonged physical health issues.
+
+
+
+__Categorical Variables:__
+
+*ADDEPEV3 (Depression Diagnosis):* 
+
+The frequency table indicates the proportion of respondents who have ever been diagnosed with depression. Approximately 19.463% of respondents reported having been diagnosed with depression, while 80.537% reported they have not. This indicates that mental health conditions are a significant concern for nearly 1 in 5 individuals.
+
+
+*EMPLOY1 (Employment Status):*  
+
+The frequency distribution for employment status provides a breakdown of the respondents’ work status. With categories like “Employed,” “Student,” “Retired,” etc., we can see clearly which groups dominate the sample. 
+In the results, ‘Employed’ had the highest proportion with 43.802% of respondents, with ‘Retired’ in second highest with 30.245%, the rest of the work status’ are smaller in proportion, with each one being below 10%. 
+
+---
+
+__Bivariate Statistics:__
+
+*Pearson Correlation:*
+
+The Pearson correlation between MENTHLTH and PHYSHLTH was approximately 0.309, indicating a moderate positive relationship. This suggests that as the number of days with poor physical health increases, the number of days with poor mental health tends to increase as well. This supports the project idea that physical health status is connected with mental health burden.
+
+
+
+*Combined Grouped Summary (ADDEPEV3 & EMPLOY1):*
+
+To further understand mental health variation across groups, we created a grouped summary of MENTHLTH by both depression diagnosis (ADDEPEV3) and employment status (EMPLOY1).
+The results show that individuals diagnosed with depression (ADDEPEV3 = Yes) report consistently higher mean and median days of poor mental health across all employment categories. 
+
+- For example, those diagnosed with depression and ‘unable to work’ employment status report a mean of about 16.3 days, nearly four times higher than any non-depressed employment group. In contrast, individuals without depression and who were employed or self-employed reported only 2–2.6 days on average.
+
+This table highlights how depression diagnosis amplifies the mental health burden within all employment categories. It also reveals that employment status alone can influence outcomes — e.g., even among those without depression, students and unemployed individuals tend to report slightly higher averages than those who are employed or retired.
+
+---
+
+__Overall Observations:__
+
+- The basic descriptive statistics indicate a highly skewed distribution for both mental and physical health days (MENTHLTH and PHYSHLTH).
+
+- There is moderate evidence from the correlation analysis that poor physical health is associated with poor mental health.
+
+- The bivariate group summary highlights that a depression diagnosis is a key factor, and employment status further differentiates mental health outcomes.
+
+---
+
+# Regression Modeling
+
+Two regression models are fit to predict `MENTHLTH` and compared on Adjusted R² and AIC.
+
+- **Model 1** — `MENTHLTH ~ PHYSHLTH`: a single-predictor baseline testing whether recent physical health alone explains mental health burden.
+- **Model 2** — `MENTHLTH ~ ADDEPEV3 + EMPLOY1`: a two-predictor model combining prior clinical diagnosis with current economic circumstance.
+
+```{r}
+# Reference: https://www.rdocumentation.org/packages/olsrr/versions/0.6.0/topics/ols_plot_diagnostics
+
+# Use cleaned dataset from Q11
+# brf_cleaned is the numeric-only version; brf_health_factors has factors
+
+# Model 1: Predict MENTHLTH using PHYSHLTH
+model1 <- lm(MENTHLTH ~ PHYSHLTH, data = brf_cleaned)
+
+# Summary of Model 1 of mental and physical burdens
+summary(model1)
+
+# Model 1 diagnostics
+ols_plot_diagnostics(model1)  # Basic residual plots
+
+# Model 2: Predict MENTHLTH using ADDEPEV3 and EMPLOY1 (categorical predictors)
+model2 <- lm(MENTHLTH ~ ADDEPEV3 + EMPLOY1, data = brf_health_factors) # Use the factor data since ADDEPEV3 and EMPLOY1 are categorical
+
+# Summary of Model 2
+summary(model2)
+
+# Model 2 diagnostics
+ols_plot_diagnostics(model2)
+
+# Compare models using Adjusted R-squared and AIC
+adj_r2_model1 <- summary(model1)$adj.r.squared
+adj_r2_model2 <- summary(model2)$adj.r.squared
+
+aic_model1 <- AIC(model1)
+aic_model2 <- AIC(model2)
+
+# Print comparison - use cat since we just want to display text showing the numbers
+cat("Adjusted R² - Model 1 (PHYSHLTH):", round(adj_r2_model1, 3), "\n")
+cat("Adjusted R² - Model 2 (ADDEPEV3 + EMPLOY1):", round(adj_r2_model2, 3), "\n")
+
+cat("AIC - Model 1 (PHYSHLTH):", round(aic_model1, 2), "\n")
+cat("AIC - Model 2 (ADDEPEV3 + EMPLOY1):", round(aic_model2, 2), "\n")
+```
+
+## Model comparison and interpretation
+
+In this question, two regression models were tested to predict MENTHLTH (number of days mental health was not good).
+
+__Model 1: MENHLTH ~ PHYSHLTH__
+
+This simple linear regression used only one continuous predictor: PHYSHLTH (number of days physical health was not good). This model tested the hypothesis that declining physical health is associated with increased mental health burden.
+
+- Adjusted R²: 0.095 - This means only about 9.5% of the variability in MENTHLTH is explained by PHYSHLTH.
+
+- AIC: 2,866,643 - A higher AIC indicates a less optimal model fit when penalizing for complexity.
+
+This model shows that physical health is related to mental health, a relationship we expected when looking at the results of other questions, but it's not strong enough to be a reliable single predictor for the full variability in mental health burden.
+
+---
+
+__Model 2: MENTHLTH ~ ADDEPEV3 + EMPLOY1__
+
+The second model included two categorical predictors:
+
+- ADDEPEV3 (Depression Diagnosis): Whether the respondent had ever been diagnosed with depression
+
+- EMPLOY1 (Employment Status): Employment category of the respondent
+
+This model aimed to evaluate how both mental health history and a respondent’s socioeconomic position (employment) relate to current mental health burden.
+
+- Adjusted R²: 0.203 - This model explains about 20.3% of the variability in MENTHLTH, which is more than double that of Model 1.
+
+- AIC: 2,814,311 - The lower AIC indicates a better balance between fit and complexity than Model 1.
+
+These results support that mental health is not only influenced by recent physical symptoms, but also by more factors such as prior clinical diagnoses and life circumstances (e.g., employment status).
+
+---
+
+__Which Model is better?:__
+
+Model 2 is the better model.  
+It has a much higher Adjusted R², indicating it explains more variability in mental health days, as well as a lower AIC, suggesting better performance when accounting for model complexity.
+
+The inclusion of ADDEPEV3 and EMPLOY1 provides meaningful insights, in that individuals diagnosed with depression and those in less stable employment categories tend to experience significantly more days of poor mental health.
+
+
+---
+
+# Summary
+
+Mental health burden in the BRFSS 2021 sample is not adequately explained by recent physical health alone (Model 1 Adjusted R² = 0.095). A model combining prior clinical depression diagnosis with current employment status more than doubles the explained variance (Model 2 Adjusted R² = 0.203, AIC = 2,814,311 vs. 2,866,643), and the AIC comparison confirms Model 2 as the better fit even after accounting for its added complexity. Both predictors carry independent explanatory weight: prior diagnosis captures psychological history, and employment status captures current economic circumstance, and neither alone would tell the same story.
+
+# Notes on Survey Data
+
+The BRFSS is a **complex-survey** design with respondent weights, stratification, and clustering. This project uses unweighted analysis for interpretive clarity, which is appropriate for identifying relationships and comparing model families but is *not* what the CDC would use for producing population-level prevalence estimates. Weighted analysis via `survey::svyglm()` would be the correct approach for a public-health inference paper.
