@@ -46,7 +46,7 @@ Real survey data is much messier than the tidy datasets in ML tutorials. BRFSS u
 ## Files
  
 - `brfss-public-health-analysis.qmd` — analysis notebook
-- `brfss2021.csv` — dataset 
+- `brfss2021.csv` — dataset (download from CDC as the file is more than 25MB and cannot be added in the repo)
 - `BRFSS_2021_Codebook.pdf` — variable codebook (download from CDC as this is 100+ pages)
 ## How to Run
  
